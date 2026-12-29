@@ -20,5 +20,11 @@ $env:DSH_GIT_REVIEW_PORT = "$ReviewPort"
 
 Set-Location $repoRoot
 $openFlag = if ($OpenBrowser) { "" } else { "--no-open" }
-Write-Host "Starting DSH Web (UI: http://127.0.0.1:$WebPort | Git Review Ingress: http://127.0.0.1:$ReviewPort)..." -ForegroundColor Cyan
+$logFile = Join-Path $PSScriptRoot "logs\git-review.log"
+Write-Host "Starting DSH Web:" -ForegroundColor Cyan
+Write-Host "  - Web UI        : http://127.0.0.1:$WebPort" -ForegroundColor Gray
+Write-Host "  - Plugin Health : http://127.0.0.1:$ReviewPort/health" -ForegroundColor Gray
+Write-Host "  - Live Logs     : http://127.0.0.1:$ReviewPort/logs" -ForegroundColor Gray
+Write-Host "  - Review JSON   : http://127.0.0.1:$ReviewPort/reviews" -ForegroundColor Gray
+Write-Host "  - Log File      : $logFile" -ForegroundColor Gray
 cmd /c "pnpm dsh web --patch `"$patchFile`" --port $WebPort $openFlag"

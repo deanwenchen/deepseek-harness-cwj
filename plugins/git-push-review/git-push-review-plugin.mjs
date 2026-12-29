@@ -9,11 +9,14 @@
 
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { basename, isAbsolute, resolve } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
+const DEFAULT_LOG_FILE = join(PLUGIN_DIR, 'logs', 'git-review.log')
 
 export const name = 'git-push-review'
 export const inject = [
@@ -49,6 +52,55 @@ function sendJson(res, status, data) {
   const payload = JSON.stringify(data, null, 2)
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
   res.end(payload)
+}
+
+function sendText(res, status, text) {
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' })
+  res.end(text)
+}
+
+function formatLocalTimestamp(date = new Date()) {
+  const pad = n => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function createPluginLogger(ctx, logFilePath) {
+  try {
+    mkdirSync(dirname(logFilePath), { recursive: true })
+  } catch (_mkdirError) {
+    // Fallback to stdout-only logging if directory cannot be created.
+  }
+
+  function write(level, stage, message) {
+    const line = `[${formatLocalTimestamp()}] [${level}] [${stage}] ${message}`
+    console.log(line)
+    try {
+      appendFileSync(logFilePath, `${line}\n`, 'utf8')
+    } catch (_appendError) {
+      // Do not break review execution if log file write fails.
+    }
+    if (level === 'WARN' || level === 'ERROR') {
+      ctx.logger.warn(line)
+    } else {
+      ctx.logger.info(line)
+    }
+  }
+
+  return {
+    logFilePath,
+    info: (stage, message) => write('INFO', stage, message),
+    warn: (stage, message) => write('WARN', stage, message),
+    error: (stage, message) => write('ERROR', stage, message),
+    tail: (maxLines = 100) => {
+      if (!existsSync(logFilePath)) return '(no logs yet)'
+      try {
+        const lines = readFileSync(logFilePath, 'utf8').split(/\r?\n/).filter(Boolean)
+        return lines.slice(-Math.max(1, Math.min(maxLines, 1000))).join('\n')
+      } catch (_readError) {
+        return '(failed to read log file)'
+      }
+    },
+  }
 }
 
 async function readJsonBody(req) {
@@ -321,8 +373,10 @@ export function apply(ctx, rawConfig = {}) {
     maxDiffChars: Number(rawConfig.maxDiffChars ?? 60000),
     maxCsFiles: Number(rawConfig.maxCsFiles ?? 30),
     skillFilePath: rawConfig.skillFilePath ?? '',
+    logFilePath: rawConfig.logFilePath ?? DEFAULT_LOG_FILE,
   }
 
+  const log = createPluginLogger(ctx, config.logFilePath)
   const queue = []
   const reviews = []
   let activeTask = null
@@ -336,6 +390,7 @@ export function apply(ctx, rawConfig = {}) {
   async function runSingleReview(task) {
     const startedAt = Date.now()
     const repoName = basename(task.repoPath)
+    const shortRange = `${task.remoteSha.slice(0, 7)}..${task.localSha.slice(0, 7)}`
     const entry = {
       taskId: task.taskId,
       repoPath: task.repoPath,
@@ -355,10 +410,12 @@ export function apply(ctx, rawConfig = {}) {
       durationMs: 0,
     }
 
+    log.info('TASK_START', `开始处理任务 ${task.taskId} | repo=${repoName} | branch=${task.branch} | sha=${shortRange}`)
+
     try {
       if (config.branches.length > 0 && !config.branches.includes(task.branch)) {
         entry.status = 'SKIPPED_BRANCH'
-        ctx.logger.info(`[git-push-review] skip branch ${task.branch} (${repoName})`)
+        log.info('SKIP_BRANCH', `分支 ${task.branch} 不在监控列表 (${config.branches.join(', ')})，直接跳过`)
         return
       }
 
@@ -373,19 +430,22 @@ export function apply(ctx, rawConfig = {}) {
 
       if (diffInfo.skippedReason) {
         entry.status = diffInfo.skippedReason === 'branch-delete' ? 'SKIPPED_DELETE' : 'SKIPPED_NO_CS'
-        ctx.logger.info(`[git-push-review] ${entry.status} (${repoName})`)
+        log.info('SKIP_DIFF', `跳过审查 (${entry.status}) | repo=${repoName} | 无 C# 代码改动，0 Token`)
         return
       }
+
+      log.info('DIFF_OK', `提取到 ${diffInfo.changedFiles.length} 个 .cs 文件改动: ${diffInfo.changedFiles.join(', ')}`)
 
       const l1Hits = runL1Prefilter(diffInfo.diffText)
       entry.l1Hits = l1Hits
       if (l1Hits.length === 0) {
         entry.status = 'SKIPPED_L1_CLEAN'
-        ctx.logger.info(`[git-push-review] L1 clean, 0 tokens (${repoName}, ${diffInfo.changedFiles.length} .cs files)`)
+        log.info('L1_CLEAN', `L1 预筛安全放行 (0 Token) | repo=${repoName} | 改动文件=${diffInfo.changedFiles.length} 个`)
         return
       }
 
-      ctx.logger.info(`[git-push-review] L1 hit ${l1Hits.length} line(s) in ${repoName}, launching hidden read-only DSH review...`)
+      const hitSummary = l1Hits.map(h => `${h.file}:${h.line}(${h.ruleId})`).join(', ')
+      log.warn('L1_HIT', `L1 命中 ${l1Hits.length} 处高危特征 -> ${hitSummary}`)
 
       const preset = await ctx.agentPresets.resolve(config.agentPreset)
       const presetScope = await ctx.agentPresets.acquireScope(preset.id)
@@ -408,6 +468,7 @@ export function apply(ctx, rawConfig = {}) {
 
       try {
         const agentOptions = { ...ctx.agentDefaultModel.currentSelection() }
+        log.info('DSH_START', `启动隐身只读审查 Agent | sessionId=${sessionId} | preset=${config.permissionPreset} | model=${agentOptions.provider}/${agentOptions.model}`)
         handle = await ctx.agents.create({
           sessionId,
           signal: ac.signal,
@@ -488,9 +549,9 @@ export function apply(ctx, rawConfig = {}) {
           await workspace.attachSession(sessionId)
           entry.attachedToSidebar = true
           keepAttached = true
-          ctx.logger.warn(`[git-push-review] HIGH RISK found in ${repoName}! Attached session ${sessionId} to sidebar.`)
+          log.warn('DSH_HIGH_RISK', `发现高危风险！已挂载到左侧会话列表 | riskLevel=${parsed?.riskLevel ?? 'HIGH'} | findings=${parsed?.findings?.length ?? 0} | sessionId=${sessionId} | summary=${parsed?.summary ?? ''}`)
         } else {
-          ctx.logger.info(`[git-push-review] Review finished (${entry.status}) for ${repoName}; keeping sidebar clean.`)
+          log.info('DSH_SAFE', `审查完成 (${entry.status})，左侧列表保持干净 | riskLevel=${parsed?.riskLevel ?? 'SAFE'} | summary=${parsed?.summary ?? ''}`)
         }
       } finally {
         clearTimeout(timer)
@@ -510,10 +571,11 @@ export function apply(ctx, rawConfig = {}) {
     } catch (err) {
       entry.status = 'ERROR'
       entry.error = err instanceof Error ? err.message : String(err)
-      ctx.logger.warn(`[git-push-review] task ${task.taskId} failed: ${entry.error}`)
+      log.error('TASK_ERROR', `任务 ${task.taskId} 执行失败: ${entry.error}`)
     } finally {
       entry.durationMs = Date.now() - startedAt
       recordReview(entry)
+      log.info('TASK_END', `任务结束 ${task.taskId} | status=${entry.status} | attachedToSidebar=${entry.attachedToSidebar} | duration=${entry.durationMs}ms`)
     }
   }
 
@@ -567,6 +629,7 @@ export function apply(ctx, rawConfig = {}) {
           sidebarPolicy: config.sidebarPolicy,
           branches: config.branches,
           skillLoaded: Boolean(config.skillFilePath && existsSync(config.skillFilePath)),
+          logFilePath: log.logFilePath,
           queueLength: queue.length,
           activeTask: activeTask ? { taskId: activeTask.taskId, repoPath: activeTask.repoPath } : null,
           totalReviews: reviews.length,
@@ -584,6 +647,22 @@ export function apply(ctx, rawConfig = {}) {
     {
       kind: 'exact',
       auth: 'anonymous',
+      path: '/logs',
+      handler: (req, res) => {
+        let maxLines = 100
+        try {
+          const url = new URL(req.url ?? '/logs', 'http://127.0.0.1')
+          const raw = Number(url.searchParams.get('lines'))
+          if (Number.isFinite(raw) && raw > 0) maxLines = raw
+        } catch (_urlError) {
+          // Keep default maxLines.
+        }
+        sendText(res, 200, log.tail(maxLines))
+      },
+    },
+    {
+      kind: 'exact',
+      auth: 'anonymous',
       path: config.path,
       handler: async (req, res) => {
         if (req.method !== 'POST') {
@@ -594,16 +673,20 @@ export function apply(ctx, rawConfig = {}) {
         try {
           const body = await readJsonBody(req)
           if (typeof body.repoPath !== 'string' || !isAbsolute(body.repoPath) || !existsSync(body.repoPath)) {
+            log.warn('HTTP_REJECT', `拒绝无效 repoPath: ${JSON.stringify(body.repoPath)}`)
             sendJson(res, 400, { error: 'repoPath must be an existing absolute directory path' })
             return
           }
           if (typeof body.localSha !== 'string' || !/^[0-9a-f]{40}$/i.test(body.localSha)) {
+            log.warn('HTTP_REJECT', `拒绝无效 localSha: ${JSON.stringify(body.localSha)}`)
             sendJson(res, 400, { error: 'localSha must be a 40-char git SHA' })
             return
           }
           const queued = enqueueTask(body)
+          log.info('HTTP_IN', `收到推送触发 | repo=${basename(body.repoPath)} | branch=${body.branch ?? 'refs/heads/master'} | sha=${String(body.remoteSha ?? ZERO_SHA).slice(0, 7)}..${body.localSha.slice(0, 7)} | taskId=${queued.taskId} | coalesced=${queued.coalesced}`)
           sendJson(res, 202, { accepted: true, ...queued })
         } catch (err) {
+          log.error('HTTP_ERROR', `请求解析失败: ${err instanceof Error ? err.message : String(err)}`)
           sendJson(res, err?.status ?? 500, { error: err instanceof Error ? err.message : String(err) })
         }
       },
@@ -618,5 +701,5 @@ export function apply(ctx, rawConfig = {}) {
     disposed = true
   }, 'git-push-review: lifecycle')
 
-  ctx.logger.info(`[git-push-review] listening on isolated webServer: POST ${config.path}, GET /health, GET /reviews`)
+  log.info('STARTUP', `插件已就绪 | POST ${config.path} | GET /health | GET /reviews | GET /logs | sidebarPolicy=${config.sidebarPolicy} | skillLoaded=${Boolean(config.skillFilePath && existsSync(config.skillFilePath))} | logFile=${log.logFilePath}`)
 }
