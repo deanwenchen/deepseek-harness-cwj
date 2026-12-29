@@ -1,5 +1,5 @@
 # Zero-modification DSH overlay for local Git push code review.
-# Loaded via: pnpm dsh web --patch extensions/git-push-review/cordis.yml
+# Loaded via: pnpm dsh web --patch plugins/git-push-review/cordis.yml
 #
 # 1. Disables default session-log upload and external OTEL telemetry.
 # 2. Adds a non-blocking `review-readonly` permission preset (sandbox=read-only, approval=never).
