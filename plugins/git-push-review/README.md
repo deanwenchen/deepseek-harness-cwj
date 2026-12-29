@@ -32,4 +32,5 @@ powershell -ExecutionPolicy Bypass -File .\plugins\git-push-review\sync-upstream
 
 ## Architecture & Design Notes
 
-See [docs/architecture.md](./docs/architecture.md).
+- [HANDOFF.md](./HANDOFF.md) — full dev context, Windows build env (`tsrs`), verified status & next TODOs for new sessions.
+- [docs/architecture.md](./docs/architecture.md) — complete architecture analysis, GitLab 8.3.4 constraints & roadmap.
