@@ -1,0 +1,9 @@
+#!/bin/sh
+# Non-blocking Git pre-push hook -> notifies local DSH git-push-review plugin on 127.0.0.1:3081.
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+NODE_BIN="node"
+if [ -x "/d/Tools/node-v24.24.0-win-x64/node.exe" ]; then
+  NODE_BIN="/d/Tools/node-v24.24.0-win-x64/node.exe"
+fi
+"$NODE_BIN" "$HOOK_DIR/pre-push.mjs" "$@" || true
+exit 0

@@ -1,0 +1,64 @@
+# Zero-modification DSH overlay for local Git push code review.
+# Loaded via: pnpm dsh web --patch extensions/git-push-review/cordis.yml
+#
+# 1. Disables default session-log upload and external OTEL telemetry.
+# 2. Adds a non-blocking `review-readonly` permission preset (sandbox=read-only, approval=never).
+# 3. Mounts an isolated loopback HTTP ingress server on 127.0.0.1:3081 (never exposes Web UI /api).
+
+- id: session-log-deepseek
+  disabled: true
+
+- id: session-telemetry-otel
+  disabled: true
+
+- id: otel
+  disabled: true
+
+- id: permission
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      review-readonly:
+        sandbox: read-only
+        approval: never
+        name: review-readonly
+        description: Background read-only code review without blocking approval prompts.
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+
+- insert:
+    - id: git-push-review-ingress
+      name: cordis:group
+      group: true
+      isolate:
+        webServer: true
+      config:
+        - id: git-push-review-server
+          name: '@deepseek-ai/dsh-host-webserver'
+          config:
+            host: '127.0.0.1'
+            port: !!js Number(process.env.DSH_GIT_REVIEW_PORT ?? 3081)
+
+        - id: git-push-review-plugin
+          name: './git-push-review-plugin.mjs'
+          config:
+            path: /local-git-push
+            branches:
+              - refs/heads/master
+              - refs/heads/main
+            agentPreset: standard
+            permissionPreset: review-readonly
+            # 'high-only' (recommended): hidden during review, attach to sidebar only on HIGH/CRITICAL
+            # 'always': always attach reviewed session to sidebar
+            # 'never': never attach to sidebar (query via GET /reviews only)
+            sidebarPolicy: high-only
+            timeoutMs: 180000
+            maxDiffChars: 60000
+            maxCsFiles: 30
+            skillFilePath: !!js process.env.DSH_GIT_REVIEW_SKILL_PATH ?? 'C:\\Users\\babybus\\.gemini\\config\\skills\\parameterized-query\\SKILL.md'
